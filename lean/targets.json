@@ -6,7 +6,7 @@
     "lean_toolchain": "leanprover/lean4:v4.35.0",
     "mathlib_revision": "56a005855ea17e0b0958f73ec801ae140b0a1679"
   },
-  "harness_revision": "e23bd358a985e46c85333ec5d51cdba90b7c58e2",
+  "harness_revision": "2013bfc6f06d0a547d796402183209880f496026",
   "repository": "lean4human/L4H-20261208-100436-2479-GirardGourFixedConcurrenceNegativityBinegativityLower",
   "schema": "mathesis.paper-targets.v1",
   "targets": {
