@@ -1,4 +1,5 @@
 """Prove guards read from the installed Mathesis workflows using the host Verus."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +11,7 @@ HOST = Path(__file__).resolve().parents[2]
 WORKFLOWS = HOST / ".github/workflows"
 PROOF = WORKFLOWS / "paper-proof.yml"
 PUBLISH = WORKFLOWS / "paper-publish.yml"
+REGISTRY = HOST / "lean/targets.json"
 
 # Each input denotes the result of the corresponding Actions comparison on the
 # actual payload. Complementary comparisons share one input. String folding,
@@ -44,6 +46,8 @@ ATOMS = {
     "steps.plan.outcome == 'success'": "planned",
     "steps.cache.outputs.cache-hit == 'true'": "cache_hit",
     "steps.cache.outputs.cache-hit != 'true'": "!cache_hit",
+    "vars.ENABLE_PAPER_FIXTURES == 'true'": "fixtures_enabled",
+    "fromJSON('false')": "false",
     "steps.headcheck.outputs.check_id != ''": "has_check",
     "github.event.pull_request.merged == true": "merged",
     "github.event.workflow_run.conclusion == 'success'": "origin_success",
@@ -64,16 +68,18 @@ OFFICIAL = """!cancelled && !(classified && preparation) && (if pr { !draft && (
 FORK = "prior && fork && branch && !deleted && (push || manual)"
 PRESERVE = "prior && (manual || merged || (completion && origin_success && (origin_pr || origin_push || origin_manual)))"
 
+PROOF_STEP = "Check the submitted proof against the fixed target"
 CHECK_STEPS = {
     "Attach the contribution gate to the actual PR head": "prior && pr",
     "Read candidate Git objects and select the target": "prior && pr",
     "Restore only an exact trusted foundation cache": "prior && (push || manual)",
     "Load the cached Mathlib environment": "prior && cache_hit",
-    "Prepare the pinned offline environment": "prior && !cache_hit",
+    "Prepare the pinned environment": "prior && !cache_hit",
     "Save trusted foundations only from the protected default branch": "prior && push && !cache_hit",
     "actions/cache/save": "prior && push && !cache_hit",
-    "Exercise real proof acceptance and rejection in the sandbox": "prior && !pr",
-    "Check the exact proof in the offline sandbox": "prior && pr && solution",
+    "Configure the disposable runner for Comparator namespaces": "false",
+    "Exercise real proof acceptance and rejection": "prior && fixtures_enabled && !pr",
+    PROOF_STEP: "prior && pr && solution",
     "Extract target statements for maintenance validation": "prior && (!pr || maintenance)",
     "Preserve actual inputs and receipts": "!pr || planned",
     "Clean disposable sources and build scratch": "true",
@@ -85,7 +91,7 @@ FORK_STEPS = {
     "actions/checkout": "prior && solution_delta",
     "dtolnay/rust-toolchain": "prior && solution_delta",
     "Build the pinned checker and prepare the exact solution": "prior && solution_delta",
-    "Prepare the pinned offline environment": "prior && solution_delta",
+    "Prepare the pinned environment": "prior && solution_delta",
     'Verified against ${{ steps.base.outputs.sha }} ${{ steps.input.outputs.upstream_marker }}': "prior && solution_delta",
 }
 
@@ -140,7 +146,21 @@ def step_guards(name, job, policies, unconditional=()):
         raise ValueError(f"Missing {name} steps {policies.keys() - seen}")
 
 
-def source(proof, publish):
+def check_checker_revision(jobs, revision):
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("lean/targets.json must pin the full Mathesis commit")
+    for job_name, job in jobs.items():
+        refs = [
+            step["with"].get("ref")
+            for step in job["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("repository") == "the-omega-institute/mathesis"
+        ]
+        if refs != [revision]:
+            raise ValueError(f"{job_name} must check out Mathesis exactly once at {revision}, got {refs}")
+
+
+def source(proof, publish, revision):
     def require(value, explanation):
         if not value:
             raise ValueError(explanation)
@@ -158,6 +178,9 @@ def source(proof, publish):
     admission, check, fork = (jobs[k] for k in ("admission", "check", "fork_precheck"))
     preserve = publish["jobs"]["preserve"]
     initial = jobs["initial"]
+    check_checker_revision({
+        "admission": admission, "check": check, "fork_precheck": fork, "preserve": preserve,
+    }, revision)
     require(initial["permissions"] == {"contents": "read"} and
             initial["outputs"] == {"preparation": '${{ steps.registry.outputs.preparation }}'} and
             initial["steps"][0]["id"] == "registry", "unexpected publication registry input or permissions")
@@ -186,21 +209,28 @@ def source(proof, publish):
             and origin["env"]["ORIGIN_EVENT"] == '${{ github.event.workflow_run.event }}'
             and origin["env"]["PR_NUMBER"] == '${{ github.event.pull_request.number }}',
             "publisher uses a different run or attempt")
-    script = origin["run"].splitlines()
+    script = [line for line in origin["run"].splitlines() if not line.lstrip().startswith("#")]
     require(script[0] == "set -euo pipefail" and script[1] == 'if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then'
             and script[script.index("fi") + 1:] == [
         'case "$ORIGIN_EVENT" in',
-        "  pull_request_target) evidence_step='Check the exact proof in the offline sandbox' ;;",
+        f"  pull_request_target) evidence_step='{PROOF_STEP}' ;;",
         "  push|workflow_dispatch) evidence_step='Extract target statements for maintenance validation' ;;",
         "  *) exit 1 ;;",
         "esac",
         'produced=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGIN_RUN/attempts/$ORIGIN_ATTEMPT/jobs?per_page=100" |',
-        """  jq -r --arg step "$evidence_step" 'any(.jobs[];""",
-        f'    .name == "{check["name"]}" and .conclusion == "success" and',
-        '    any(.steps[]; .name == $step and .conclusion == "success") and',
-        f"""    any(.steps[]; .name == "{evidence_step["name"]}" and .conclusion == "success"))')""",
+        """  jq -r --arg step "$evidence_step" '""",
+        '    def needs_receipt_publisher($evidence_step):',
+        f'      [.jobs[] | select(.name == "{check["name"]}")] |',
+        '      if length != 1 then true',
+        '      else .[0] |',
+        '        (.conclusion == "skipped" or',
+        '         any(.steps[]?;',
+        f'           (.name == $evidence_step or .name == "{evidence_step["name"]}") and',
+        '           .conclusion == "skipped")) | not',
+        '      end;',
+        """    needs_receipt_publisher($step)')""",
         'echo "produced=$produced" >> "$GITHUB_OUTPUT"',
-    ], "publisher must select successful original proof or elaboration and upload")
+    ], "publisher must defer unknown step results to the original proof or elaboration verifier")
     policies = [
         guard("initial", initial, INITIAL),
         *step_guards("initial", initial, {"Identify a generated publication awaiting source review": "prior"}),
@@ -213,7 +243,6 @@ def source(proof, publish):
         *step_guards("official", check, CHECK_STEPS, {
             "actions/checkout",
             "dtolnay/rust-toolchain", "Build the trusted checker", "Extract the pinned foundation from Git data",
-            "Configure the disposable runner for Comparator namespaces",
         }),
         *step_guards("fork", fork, FORK_STEPS),
         *step_guards("preserve", preserve, {
@@ -231,7 +260,8 @@ def verify():
     with tempfile.TemporaryDirectory(prefix="paper-workflows-") as temp:
         path = Path(temp) / "installed.rs"
         proof, publish = [yaml.load(f.read_bytes(), Loader=WorkflowLoader) for f in (PROOF, PUBLISH)]
-        path.write_text(source(proof, publish), encoding="utf-8")
+        revision = json.loads(REGISTRY.read_bytes())["harness_revision"]
+        path.write_text(source(proof, publish, revision), encoding="utf-8")
         subprocess.run([HOST / ".chrono-harness/bin/verus", "--crate-type=lib", "--no-cheating",
                         "--no-external-by-default", path], cwd=temp, check=True)
 
